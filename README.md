@@ -12,7 +12,7 @@ Get **Windows v0.3.0 / Mac v0.3.4** downloads on the [website](https://youngwoos
 
 | Pairing | Implementation | Verification |
 | --- | --- | --- |
-| Windows → Windows | Main and Secondary, custom shortcuts, edge handoff, text clipboard | Earlier user hardware tests confirmed input sharing; new indicator UI still requires Windows testing |
+| Windows → Windows | Main and Secondary, custom shortcuts, edge handoff (clipboard sharing removed from source 0.4.0) | Earlier user hardware tests confirmed input sharing; new indicator UI still requires Windows testing |
 | Windows ↔ Mac | Both Main/Secondary roles implemented using common RFCOMM protocol | Native build/signature verified; reported macOS26.6.2–Windows input control unresolved; see investigation |
 | Mac → Mac | Same Mac app on both computers, one Main and one Secondary | **Not hardware-tested** |
 
@@ -26,7 +26,7 @@ This is an experimental, unsigned/ad-hoc signed prototype, not a security-review
 4. On Windows Main, drag the **Screen arrangement** cards to match the desk and **Save screen settings**.
 5. Move through the facing outer edge's **middle 80%** to cross computers. Top/bottom 10% remain local. Entry height is mapped proportionally; local-monitor seams do not switch PCs. Release keys/buttons before automatic crossing.
 6. **F8** also switches and returns (some keyboards need Fn+F8). On Windows Main, **Switch shortcut** saves a custom binding. F1–F24 and supported modifier combinations are available; reserved/unsafe combinations are rejected.
-7. Copy → switch → paste shares plain Unicode text, up to 256KiB UTF-8. Files, images and formatting are not shared. Switching can transfer sensitive clipboard text.
+7. From source version 0.4.0 the switch is immediate: input captured right after the shortcut or edge crossing is streamed to the secondary in order instead of waiting for a reply. If the secondary refuses or stays silent for 2 seconds, control returns to Main. Clipboard sharing was removed in 0.4.0; copy and paste stay on each PC. An empty compatibility marker is still exchanged so older Windows builds and the Mac preview keep completing the handshake.
 8. Minimize to keep running. **Stop** ends sharing and automatic reconnect; closing exits.
 
 ## A quieter edge indicator

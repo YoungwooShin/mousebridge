@@ -64,7 +64,6 @@ internal sealed class InputInjector
     private readonly HashSet<(int Vk,int Scan,int Extended)> keys=[];
     private readonly HashSet<int> buttons=[];
     public bool AnyHeld=>keys.Count>0||buttons.Count>0;
-    public bool ControlDown=>keys.Any(k=>k.Vk is 0x11 or 0xA2 or 0xA3);
     public void Apply(InputAction a)
     {
         a=KeyEncoding.Normalize(a);NativeInput.Inject(a);
@@ -83,7 +82,6 @@ internal sealed class InputCapture : IDisposable
 {
     private readonly NativeInput.HookProc keyProc,mouseProc;
     private IntPtr keyHook,mouseHook;
-    private bool deferredV;
     private SwitchShortcut shortcut;
     private ShortcutGesture gesture;
     private readonly Action<Action> post;
@@ -91,9 +89,6 @@ internal sealed class InputCapture : IDisposable
     private readonly HashSet<int> physicalButtons=[];
     private int shortcutId,gestureVersion;
     private bool closed;
-    public bool DeferPaste{get;set;}
-    public event Action? CopyRequested;
-    public event Action? PasteRequested;
     private NativeInput.Point anchor,saved;
     public bool Active{get;private set;}
     public event Action? Toggle;
@@ -146,13 +141,6 @@ internal sealed class InputCapture : IDisposable
                 var decision=gesture.Process(key,up,physicalCtrl,physicalAlt,physicalShift,physicalKeys.Contains(0x5B)||physicalKeys.Contains(0x5C));
                 if(decision.Toggle){int version=gestureVersion;post(()=>{if(!closed&&version==gestureVersion)Toggle?.Invoke();});}
                 if(decision.Consume)return new(1);
-                if(k.Vk==0x56&&up&&deferredV){deferredV=false;return new(1);}
-                bool ctrl=(NativeInput.GetAsyncKeyState(0x11)&0x8000)!=0;
-                if(!Active&&!up&&ctrl&&k.Vk is 0x43 or 0x2D)CopyRequested?.Invoke();
-                if(!Active&&!up&&DeferPaste&&ctrl&&k.Vk==0x56&&
-                    (NativeInput.GetAsyncKeyState(0x10)&0x8000)==0&&(NativeInput.GetAsyncKeyState(0x12)&0x8000)==0&&
-                    (NativeInput.GetAsyncKeyState(0x5B)&0x8000)==0&&(NativeInput.GetAsyncKeyState(0x5C)&0x8000)==0)
-                {deferredV=true;PasteRequested?.Invoke();return new(1);}
                 if(Active){Captured?.Invoke(KeyEncoding.Normalize(new(InputActionKind.Key,(int)k.Vk,(int)k.Scan,(up?1:0)|((k.Flags&1)!=0?2:0))));return new(1);}
             }
         }return NativeInput.CallNextHookEx(keyHook,code,w,l);
