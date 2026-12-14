@@ -49,6 +49,7 @@ internal sealed partial class RemoteControl
     {
         int x=receiverLeft?receiverScreen.Left+3:receiverScreen.Right-3;
         int y=ScreenEdge.Y(receiverScreen,entryRatio);
+        injector.ResyncPointer();
         if(!NativeInput.SetCursorPos(x,y))log("Could not position the secondary cursor at the entry edge; input continues from the current position.");
         edgeCooldown=Environment.TickCount64+600;returnRequested=false;
     }

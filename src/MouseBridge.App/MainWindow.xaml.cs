@@ -26,7 +26,7 @@ public partial class MainWindow : Window
         InitializeComponent();
         Height=Math.Min(Height,Math.Max(MinHeight,SystemParameters.WorkArea.Height-24));
         Width=Math.Min(Width,Math.Max(MinWidth,SystemParameters.WorkArea.Width-24));
-        InitializeEdgeControls();InitializeShortcutControls();SetRoleSelection(null);Log($"MouseBridge 0.4.0 · switch shortcut: {currentShortcut.DisplayName}");
+        InitializeEdgeControls();InitializeShortcutControls();SetRoleSelection(null);Log($"MouseBridge 0.4.1 · switch shortcut: {currentShortcut.DisplayName}");
         StateChanged+=(_,_)=>Log($"Window state: {WindowState} (input engine remains active)");
         Closing+=async(_,e)=>
         {

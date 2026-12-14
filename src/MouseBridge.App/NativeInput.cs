@@ -35,6 +35,15 @@ internal static partial class NativeInput
     {ReserveShortcut(0x4D44,shortcut);ReleaseShortcut(0x4D44);}
     internal static bool OtherKeysHeld(int switchKey=0x77)
     { for(int k=1;k<256;k++)if(k!=switchKey&&(GetAsyncKeyState(k)&0x8000)!=0)return true;return false; }
+    internal readonly record struct VirtualDesktop(int Left,int Top,int Width,int Height);
+    internal static VirtualDesktop Desktop()=>new(GetSystemMetrics(76),GetSystemMetrics(77),Math.Max(1,GetSystemMetrics(78)),Math.Max(1,GetSystemMetrics(79)));
+    // Absolute move (MOVE|ABSOLUTE|VIRTUALDESK): the receiver's pointer speed/acceleration is not applied again.
+    internal static void MoveTo(int x,int y,VirtualDesktop d)
+    {
+        var input=new Input{Type=0};
+        input.Union.Mouse=new MouseInput{Dx=PointerMath.ToAbsolute(x,d.Left,d.Width),Dy=PointerMath.ToAbsolute(y,d.Top,d.Height),Flags=0xC001};
+        if(SendInput(1,[input],Marshal.SizeOf<Input>())!=1)throw new Win32Exception(Marshal.GetLastWin32Error(),"SendInput failed. Elevated apps and secure desktops are not supported.");
+    }
     internal static void Inject(InputAction a)
     {
         a=KeyEncoding.Normalize(a);InputWire.Validate(a);var input=new Input();
@@ -63,10 +72,28 @@ internal sealed class InputInjector
 {
     private readonly HashSet<(int Vk,int Scan,int Extended)> keys=[];
     private readonly HashSet<int> buttons=[];
+    private NativeInput.Point pointer;
+    private bool tracking;
+    private long lastMove;
     public bool AnyHeld=>keys.Count>0||buttons.Count>0;
+    // Call after the cursor is placed by other means (edge entry).
+    public void ResyncPointer()=>tracking=false;
+    private void MovePointer(int dx,int dy)
+    {
+        long now=Environment.TickCount64;
+        // During continuous motion keep our own position: an absolute move may not be visible to GetCursorPos yet.
+        // After a short pause, follow the real cursor again (local mouse use, clipping between monitors).
+        if(!tracking||now-lastMove>30)
+            if(!NativeInput.GetCursorPos(out pointer))throw new Win32Exception("Could not read the cursor position");
+        var d=NativeInput.Desktop();
+        pointer.X=PointerMath.Step(pointer.X,dx,d.Left,d.Width);pointer.Y=PointerMath.Step(pointer.Y,dy,d.Top,d.Height);
+        NativeInput.MoveTo(pointer.X,pointer.Y,d);tracking=true;lastMove=now;
+    }
     public void Apply(InputAction a)
     {
-        a=KeyEncoding.Normalize(a);NativeInput.Inject(a);
+        a=KeyEncoding.Normalize(a);
+        if(a.Kind==InputActionKind.Move){InputWire.Validate(a);MovePointer(a.A,a.B);return;}
+        NativeInput.Inject(a);
         if(a.Kind==InputActionKind.Key){var key=(a.A,a.B,a.C&2);if((a.C&1)==0)keys.Add(key);else keys.Remove(key);}
         if(a.Kind==InputActionKind.Button){if(a.B==1)buttons.Add(a.A);else buttons.Remove(a.A);}
     }
