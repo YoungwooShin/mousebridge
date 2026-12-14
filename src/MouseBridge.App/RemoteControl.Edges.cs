@@ -5,7 +5,7 @@ internal sealed partial class RemoteControl
     private EdgeSettings edges=EdgeSettings.Load();
     private readonly EdgeIndicator edgeIndicator=new();
     private ScreenRect sourceScreen,receiverScreen;
-    private bool edgeStarting,edgeSession,receiverEdge,receiverLeft,receiverPlace,returnRequested;
+    private bool edgeStarting,edgeSession,receiverEdge,receiverLeft,returnRequested;
     private int entryRatio;
     private long edgeCooldown,returnRequestTime,lastReceiverMove;
     private int lastReceiverDx;
@@ -13,17 +13,17 @@ internal sealed partial class RemoteControl
     {
         if(!dispatcher.CheckAccess()){dispatcher.Invoke(()=>ChangeEdges(settings));return;}
         settings.Validate();
-        if(tx!=Guid.Empty||pending!=Guid.Empty||rx!=Guid.Empty||clipboardReturn!=Guid.Empty)throw new InvalidOperationException("Return to the main PC before changing screen settings.");
+        if(tx!=Guid.Empty||rx!=Guid.Empty)throw new InvalidOperationException("Return to the main PC before changing screen settings.");
         edges=settings;edgeCooldown=Environment.TickCount64+750;
     }
     private void LocalEdgeMove(int x,int y,int dx)
     {
-        if(server||!edges.Enabled||tx!=Guid.Empty||pending!=Guid.Empty||clipboardReturn!=Guid.Empty||Environment.TickCount64<edgeCooldown||capture==null||capture.OtherKeysHeld())return;
+        if(server||!edges.Enabled||tx!=Guid.Empty||Environment.TickCount64<edgeCooldown||capture==null||capture.OtherKeysHeld())return;
         var screen=NativeInput.ScreenAt(x,y);
         if(!ScreenEdge.Hit(screen,x,y,edges.SecondaryLeft,dx)||!NativeInput.OutsideDesktop(screen,y,edges.SecondaryLeft))return;
         sourceScreen=screen;entryRatio=ScreenEdge.Ratio(screen,y);
         edgeStarting=true;
-        // Leave the low-level hook before clipboard/control work or moving windows.
+        // Leave the low-level hook before control work or moving the cursor.
         _=dispatcher.InvokeAsync(()=>{try{if(edgeStarting&&!disposed&&capture!=null&&!capture.OtherKeysHeld()&&StillAtSourceEdge())Toggle();}catch(Exception ex){Fail(ex);}finally{edgeStarting=false;}});
         edgeCooldown=Environment.TickCount64+750;
     }
@@ -32,24 +32,25 @@ internal sealed partial class RemoteControl
         return NativeInput.GetCursorPos(out var point)&&ScreenEdge.InPortal(sourceScreen,point.Y)&&
             (edges.SecondaryLeft?point.X<=sourceScreen.Left:point.X>=sourceScreen.Right);
     }
-    private void QueueEdgeStart()
+    // Reads the local cursor, so it must run before capture moves the cursor to its anchor.
+    private Message? PrepareEdgeStart(Guid id)
     {
         edgeSession=edges.Enabled;
-        if(!edgeSession)return;
+        if(!edgeSession)return null;
         if(!edgeStarting)
         {
             NativeInput.GetCursorPos(out var point);sourceScreen=NativeInput.ScreenForEntry(edges.SecondaryLeft);
             entryRatio=ScreenEdge.Ratio(sourceScreen,point.Y);
         }
-        Queue(new(edgeStarting?MessageKind.EdgeEnter:MessageKind.EdgeConfigure,ScreenEdge.Encode(pending,edges.SecondaryLeft,entryRatio)));
         log($"Screen session: secondary {(edges.SecondaryLeft?"left":"right")}, entry={(edgeStarting?"edge":"shortcut")}, source={sourceScreen.Width}x{sourceScreen.Height}");
+        return new(edgeStarting?MessageKind.EdgeEnter:MessageKind.EdgeConfigure,ScreenEdge.Encode(id,edges.SecondaryLeft,entryRatio));
     }
     private void PlaceReceiverAtEdge()
     {
-        if(!receiverEdge||!receiverPlace)return;
         int x=receiverLeft?receiverScreen.Left+3:receiverScreen.Right-3;
         int y=ScreenEdge.Y(receiverScreen,entryRatio);
-        if(!NativeInput.SetCursorPos(x,y))throw new InvalidOperationException("Cannot position the secondary cursor.");
+        injector.ResyncPointer();
+        if(!NativeInput.SetCursorPos(x,y))log("Could not position the secondary cursor at the entry edge; input continues from the current position.");
         edgeCooldown=Environment.TickCount64+600;returnRequested=false;
     }
     private void CheckReceiverEdge(InputAction action)
@@ -60,7 +61,7 @@ internal sealed partial class RemoteControl
     }
     private void PollReceiverEdge()
     {
-        if(!receiverEdge||clipboardStart!=Guid.Empty||lastReceiverDx==0||injector.AnyHeld||Environment.TickCount64<edgeCooldown)return;
+        if(!receiverEdge||lastReceiverDx==0||injector.AnyHeld||Environment.TickCount64<edgeCooldown)return;
         if(Environment.TickCount64-lastReceiverMove>150)return;
         if(returnRequested&&Environment.TickCount64-returnRequestTime<500)return;
         if(!NativeInput.GetCursorPos(out var point))return;
@@ -75,15 +76,17 @@ internal sealed partial class RemoteControl
         var e=ScreenEdge.Decode(m.Payload);
         if(m.Kind is MessageKind.EdgeEnter or MessageKind.EdgeConfigure)
         {
-            if(!server||rx!=e.Session||clipboardStart!=e.Session)return;
-            receiverEdge=true;receiverPlace=m.Kind==MessageKind.EdgeEnter;receiverLeft=!e.Left;entryRatio=e.Ratio;returnRequested=false;
+            if(!server||rx!=e.Session)return;
+            receiverEdge=true;receiverLeft=!e.Left;entryRatio=e.Ratio;returnRequested=false;
             receiverScreen=NativeInput.ScreenForEntry(receiverLeft);
+            // Arrives right after ControlStart and before any input, so the cursor enters at the matching height.
+            if(m.Kind==MessageKind.EdgeEnter)PlaceReceiverAtEdge();
         }
         else if(!server&&tx==e.Session&&edgeSession&&e.Left!=edges.SecondaryLeft)
         {
             if(capture==null||capture.OtherKeysHeld())return;
             log("Edge return accepted; restoring main cursor at matching height");
-            BeginReturnClipboard();
+            ReturnToMain();
             int x=edges.SecondaryLeft?sourceScreen.Left+3:sourceScreen.Right-3;
             int y=ScreenEdge.Y(sourceScreen,e.Ratio);
             NativeInput.SetCursorPos(x,y);edgeCooldown=Environment.TickCount64+600;

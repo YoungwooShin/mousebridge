@@ -24,15 +24,16 @@ internal sealed partial class RemoteControl : IDisposable
         if(disposed)throw new ObjectDisposedException(nameof(RemoteControl));
         if(!dispatcher.CheckAccess()){dispatcher.Invoke(()=>ChangeShortcut(value));return;}
         value.Validate();
-        if(tx!=Guid.Empty||pending!=Guid.Empty||clipboardReturn!=Guid.Empty)throw new InvalidOperationException("Return to the main PC and wait for clipboard transfer before changing the shortcut.");
+        if(tx!=Guid.Empty)throw new InvalidOperationException("Return to the main PC before changing the shortcut.");
         if(capture!=null)capture.ChangeShortcut(value);else if(!server)NativeInput.ProbeShortcut(value);
         shortcut=value;
         status(server?(rx==Guid.Empty?"Secondary ready to receive input":"Receiving input from main PC"):$"Main PC · {ShortcutName} to switch control");
     }
-    private Guid tx,pending;
+    private Guid tx;
+    private bool granted;
     private readonly ControlLease lease=new();
     private Guid rx=>lease.Session;
-    private long lastAck,lastPulse,requested,lastSummary;
+    private long lastAck,lastPulse,lastSummary;
     private int sentActions,receivedActions;
     private bool disposed,failed;
     public bool AllowReceive{get;set;}
@@ -96,22 +97,37 @@ internal sealed partial class RemoteControl : IDisposable
         capture=new InputCapture(shortcut,action=>{_=dispatcher.InvokeAsync(action);});
         capture.Toggle+=()=>{try{Toggle();}catch(Exception e){Fail(e);}};
         capture.LocalMove+=(x,y,dx)=>{try{LocalEdgeMove(x,y,dx);}catch(Exception ex){_=dispatcher.InvokeAsync(()=>Fail(ex));}};
-        capture.CopyRequested+=MarkCopy;
-        capture.PasteRequested+=MarkDeferredPaste;
         capture.Captured+=a=>{try{Capture(a);}catch(Exception e){Fail(e);}};
         status($"Main PC active · {ShortcutName} to switch");log($"Switch shortcut enabled: {ShortcutName}. The matching shortcut is reserved locally.");
     }
+    // Switching is immediate: local input is captured and streamed from the moment of the switch.
+    // The ordered RFCOMM stream delivers ControlStart before any input, so nothing typed or moved
+    // while the grant travels back is lost or applied locally. A refusal or 2s silence restores local control.
     private void Toggle()
     {
-        if(tx!=Guid.Empty){BeginReturnClipboard();return;}
-        if(pending!=Guid.Empty){StopSender("Switch cancelled",true);return;}
-        if(clipboardReturn!=Guid.Empty){log("Wait for clipboard receive to finish before switching again.");return;}
-        if((capture?.OtherKeysHeld()??NativeInput.OtherKeysHeld(shortcut.Key))){log($"Release other keys/buttons, then press {ShortcutName}.");return;}
-        pending=Guid.NewGuid();requested=Environment.TickCount64;
-        Queue(new(MessageKind.ControlStart,InputWire.Session(pending,InputWire.Version)));
-        QueueEdgeStart();
-        if(!disposed&&!failed)BeginStartClipboard(pending);
-        status($"Waiting for secondary · {ShortcutName} to cancel");log("Secondary input control requested");
+        if(tx!=Guid.Empty){ReturnToMain();return;}
+        if(capture==null)return;
+        if(capture.OtherKeysHeld()){log($"Release other keys/buttons, then press {ShortcutName}.");return;}
+        var id=Guid.NewGuid();
+        var edge=PrepareEdgeStart(id);
+        capture.Start();
+        tx=id;granted=false;long now=Environment.TickCount64;lastAck=now;lastPulse=now;actions.Clear();
+        Queue(new(MessageKind.ControlStart,InputWire.Session(id,InputWire.Version)));
+        if(edge!=null)Queue(edge);
+        foreach(var marker in ClipboardWire.EmptyMarker(id,ClipboardFlow.ToSub))Queue(marker); // handshake for older/Mac peers
+        if(disposed||failed||tx!=id)return;
+        EdgeActivated();
+        status($"Controlling secondary · {ShortcutName} to return");log($"Switched to secondary. Return: {ShortcutName}");
+    }
+    private void ReturnToMain()
+    {
+        Guid id=tx;if(id==Guid.Empty)return;
+        // Deliver already captured key-ups and movement before the return.
+        if(actions.Count>0){var batch=actions.ToArray();actions.Clear();Queue(new(MessageKind.InputBatch,InputWire.Encode(id,batch)));sentActions+=batch.Length;}
+        if(disposed||failed||tx!=id)return;
+        tx=Guid.Empty;granted=false;capture?.Stop();EdgeSenderStopped();
+        Queue(new(MessageKind.ControlReturn,InputWire.Session(id)));
+        status($"Main PC active · {ShortcutName} to switch");log($"{ShortcutName}: returned to main");
     }
     private void Capture(InputAction a)
     {
@@ -126,19 +142,17 @@ internal sealed partial class RemoteControl : IDisposable
         if(disposed)return;
         long now=Environment.TickCount64;
         if(now-lastTick>500)log($"Input engine delay: {now-lastTick}ms");lastTick=now;
-        ClipboardTick(now);
         if(server&&rx!=Guid.Empty)PollReceiverEdge();
-        if(pending!=Guid.Empty&&now-requested>8000)StopSender("Control request timed out",true);
         if(tx!=Guid.Empty)
         {
-            if(now-lastAck>2000){StopSender("No control response for 2 seconds",true);return;}
+            if(now-lastAck>2000){StopSender(granted?"No control response for 2 seconds":"Secondary did not accept the switch within 2 seconds",true);return;}
             if(actions.Count>0){var batch=actions.ToArray();actions.Clear();Queue(new(MessageKind.InputBatch,InputWire.Encode(tx,batch)));sentActions+=batch.Length;}
             if(disposed||failed||tx==Guid.Empty)return;
             if(now-lastPulse>=500){lastPulse=now;Queue(new(MessageKind.Heartbeat,InputWire.Session(tx)));}
         }
         else if(!server&&KeepAlive&&now-lastPulse>=1000)
         {lastPulse=now;Queue(new(MessageKind.LinkPulse,InputWire.Session(pulseId)));}
-        if(rx!=Guid.Empty&&(!AllowReceive||(clipboardStart==Guid.Empty&&lease.Expired(now))))StopReceiver(AllowReceive?"No input/heartbeat for 2 seconds":"Input permission disabled",true);
+        if(rx!=Guid.Empty&&(!AllowReceive||lease.Expired(now)))StopReceiver(AllowReceive?"No input/heartbeat for 2 seconds":"Input permission disabled",true);
         if(now-lastSummary>=5000&&(sentActions>0||receivedActions>0))
         {lastSummary=now;log($"Input totals: TX={sentActions}, RX={receivedActions}, queued={outgoing.Count}, merged movements={outgoing.MergedMoves} (content not logged)");sentActions=receivedActions=0;}
     }
@@ -158,10 +172,10 @@ internal sealed partial class RemoteControl : IDisposable
                 bool accepted=lease.TryOpen(id,m.Payload[16],server&&AllowReceive,Environment.TickCount64);
                 if(accepted)
                 {
+                    // Grant at once; input that follows in the stream is applied immediately.
                     edgeIndicator.Hide();receiverEdge=false;returnRequested=false;lastReceiverDx=0;
-                    CancelClipboard();NewClipboardWork();clipboardStart=id;clipboardDeadline=Environment.TickCount64+8000;
-                    expectedClipboardSequence=WindowsClipboard.GetClipboardSequenceNumber();lastCopySequence=null;
-                    status("Secondary · receiving switch clipboard");log("Input session accepted; waiting for clipboard before granting control");
+                    Queue(new(MessageKind.ControlGrant,InputWire.Session(id,1)));
+                    status("Receiving input from main PC");log("Input session accepted");
                 }
                 else {log("Input request rejected: check role, protocol version and active session");Queue(new(MessageKind.ControlGrant,InputWire.Session(id,0)));}break;
             }
@@ -169,47 +183,36 @@ internal sealed partial class RemoteControl : IDisposable
             {
                 Guid id=InputWire.ReadSession(m.Payload,true);if(m.Payload[16]>1)throw new InvalidDataException("Invalid grant");
                 if(server)throw new InvalidDataException("Unexpected control grant");
-                if(id!=pending){if(m.Payload[16]==1)Queue(new(MessageKind.ControlStop,InputWire.Session(id)));break;}
+                if(id!=tx)break; // Late grant for a session that already ended; its ControlReturn/Stop is already queued.
                 if(m.Payload[16]==0){StopSender("Secondary input is unavailable or the protocol version differs.",false);break;}
-                if(capture==null){StopSender("Input hooks are no longer active.",true);break;}
-                pendingClipboardGrant=true;lastAck=Environment.TickCount64;lastPulse=0;
-                if((capture?.OtherKeysHeld()??NativeInput.OtherKeysHeld(shortcut.Key)))
-                {
-                    if(!pastePending)StopSender("Release other keys/buttons before switching.",true);
-                    else status("Switch ready · release Ctrl+V to paste on the secondary PC");
-                    break;
-                }
-                ActivateGrantedControl();break;
+                granted=true;lastAck=Environment.TickCount64;break;
             }
             case MessageKind.InputBatch:
             {
                 var batch=InputWire.Decode(m.Payload);
                 if(!server||!AllowReceive||batch.Session!=rx)break;
                 if(!lease.Touch(batch.Session,Environment.TickCount64))break;
-                foreach(var a in batch.Actions)
-                {
-                    if(a.Kind==InputActionKind.Key&&(a.C&1)==0&&a.A is 0x43 or 0x2D&&injector.ControlDown)MarkCopy();
-                    injector.Apply(a);CheckReceiverEdge(a);
-                }receivedActions+=batch.Actions.Length;break;
+                foreach(var a in batch.Actions){injector.Apply(a);CheckReceiverEdge(a);}receivedActions+=batch.Actions.Length;break;
             }
             case MessageKind.EdgeConfigure:
             case MessageKind.EdgeEnter:
             case MessageKind.EdgeReturn:HandleEdge(m);break;
             case MessageKind.ClipboardBegin:
             case MessageKind.ClipboardChunk:
-            case MessageKind.ClipboardEnd:HandleClipboard(m);break;
+            case MessageKind.ClipboardEnd:break; // Clipboard sharing removed; ignore frames from older/Mac peers.
             case MessageKind.ControlReturn:
             {
                 Guid id=InputWire.ReadSession(m.Payload);
                 if(!server||id!=rx)break;
-                uint? baseline=RecentCopyBaseline();StopReceiver("Returned to main",false);
-                clipboardReturnOut=id;var token=NewClipboardWork();_=SendClipboardAsync(id,ClipboardFlow.ToMain,baseline,token);break;
+                StopReceiver("Returned to main",false);
+                foreach(var marker in ClipboardWire.EmptyMarker(id,ClipboardFlow.ToMain))Queue(marker); // older/Mac mains wait for this
+                break;
             }
             case MessageKind.ControlStop:
             {
                 Guid id=InputWire.ReadSession(m.Payload);
                 if(rx==id)StopReceiver("Peer ended the control session",false);
-                if(tx==id||pending==id||clipboardReturn==id)StopSender("Peer ended the control session",false);break;
+                if(tx==id)StopSender("Peer ended the control session",false);break;
             }
             case MessageKind.Heartbeat:
             {
@@ -217,7 +220,7 @@ internal sealed partial class RemoteControl : IDisposable
                 if(server&&AllowReceive&&id==rx){lease.Touch(id,Environment.TickCount64);Queue(new(MessageKind.HeartbeatAck,InputWire.Session(id)));}break;
             }
             case MessageKind.HeartbeatAck:
-                var ack=InputWire.ReadSession(m.Payload);if(ack==tx||(pendingClipboardGrant&&ack==pending))lastAck=Environment.TickCount64;break;
+                var ack=InputWire.ReadSession(m.Payload);if(ack==tx)lastAck=Environment.TickCount64;break;
             case MessageKind.LinkPulse:
                 Queue(new(MessageKind.LinkPulseAck,InputWire.Session(InputWire.ReadSession(m.Payload))));break;
             case MessageKind.LinkPulseAck:InputWire.ReadSession(m.Payload);break;
@@ -226,7 +229,7 @@ internal sealed partial class RemoteControl : IDisposable
     public void StopSender(string reason,bool notify)
     {
         EdgeSenderStopped();
-        Guid id=tx!=Guid.Empty?tx:pending!=Guid.Empty?pending:clipboardReturn;tx=pending=Guid.Empty;actions.Clear();capture?.Stop();CancelClipboard();
+        Guid id=tx;tx=Guid.Empty;granted=false;actions.Clear();capture?.Stop();
         if(id!=Guid.Empty)
         {
             outgoing.Clear();
@@ -237,7 +240,7 @@ internal sealed partial class RemoteControl : IDisposable
     private void StopReceiver(string reason,bool notify)
     {
         EdgeReceiverStopped(reason=="Returned to main");
-        Guid id=lease.Revoke();CancelClipboard();int releaseFailures=injector.ReleaseAll();
+        Guid id=lease.Revoke();int releaseFailures=injector.ReleaseAll();
         if(releaseFailures>0)log($"Failed to release {releaseFailures} input states on secondary. Check key states in a normal-privilege app.");
         if(id!=Guid.Empty){if(notify)Queue(new(MessageKind.ControlStop,InputWire.Session(id)));log("Secondary input released: "+reason);status("Secondary · input session ended");}
     }
@@ -250,6 +253,6 @@ internal sealed partial class RemoteControl : IDisposable
         if(disposed)return;
         if(!dispatcher.CheckAccess()){if(!dispatcher.HasShutdownStarted)dispatcher.Invoke(Dispose);return;}
         StopSender("Connection ended",false);StopReceiver("Connection ended",false);disposed=true;
-        edgeIndicator.Dispose();timer.Dispose();capture?.Dispose();capture=null;lifetime.Cancel();clipboard.Dispose();outgoing.Clear();dispatcher.BeginInvokeShutdown(DispatcherPriority.Background);
+        edgeIndicator.Dispose();timer.Dispose();capture?.Dispose();capture=null;lifetime.Cancel();outgoing.Clear();dispatcher.BeginInvokeShutdown(DispatcherPriority.Background);
     }
 }
